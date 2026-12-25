@@ -1,5 +1,8 @@
 use {
     mollusk_svm::{Mollusk, MolluskContext, result::Check},
+    pinocchio_associated_token_account_interface::instruction::{
+        AccountLenHint, AssociatedTokenAccountInstruction, BumpSeedHint, CreateMode,
+    },
     solana_account::Account,
     solana_instruction::{AccountMeta, Instruction},
     solana_program_error::ProgramError,
@@ -7,9 +10,14 @@ use {
     solana_program_pack::Pack,
     solana_pubkey::Pubkey,
     solana_rent::Rent,
-    solana_system_interface::program as system_program,
-    solana_sysvar::rent,
-    spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
+    spl_associated_token_account_interface::{
+        address::get_associated_token_address_with_program_id,
+        instruction::{
+            CreateArgs, CreateMode as InterfaceCreateMode, create_associated_token_account,
+            create_associated_token_account_idempotent, create_associated_token_account_with_args,
+            recover_nested_with_token_programs_and_signers,
+        },
+    },
     spl_token_2022_interface::{extension::ExtensionType, state::Account as Token2022Account},
     spl_token_interface::state::{Account as TokenAccount, AccountState, Mint},
     std::{collections::HashMap, path::PathBuf, vec::Vec},
@@ -58,29 +66,20 @@ fn add_token_program_by_name(
 }
 
 /// The type of ATA creation instruction to build.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub enum CreateAtaInstructionType {
-    /// The standard `Create` instruction, which can optionally include a bump seed and account length.
-    Create {
+    /// The standard `Create` instruction.
+    #[default]
+    Create,
+    /// The `CreateIdempotent` instruction.
+    CreateIdempotent,
+    /// The p-ATA-only `CreateWithArgs` instruction.
+    CreateWithArgs {
+        mode: CreateMode,
         bump: Option<u8>,
-        account_len: Option<u16>,
-        rent_sysvar_via_account: bool,
+        account_len: Option<u32>,
+        rent_sysvar: bool,
     },
-    /// The `CreateIdempotent` instruction, which can optionally include a bump seed.
-    CreateIdempotent {
-        bump: Option<u8>,
-        rent_sysvar_via_account: bool,
-    },
-}
-
-impl Default for CreateAtaInstructionType {
-    fn default() -> Self {
-        Self::Create {
-            bump: None,
-            account_len: None,
-            rent_sysvar_via_account: false,
-        }
-    }
 }
 
 /// Calculate the expected account length for a Token-2022 account with `ImmutableOwner` extension
@@ -479,12 +478,13 @@ impl AtaTestHarness {
         nested_mint: Pubkey,
     ) -> solana_instruction::Instruction {
         let wallet = self.wallet.as_ref().expect("Wallet must be set");
-
-        spl_associated_token_account_interface::instruction::recover_nested(
+        build_recover_nested_instruction(
             wallet,
             &owner_mint,
             &nested_mint,
             &self.token_program_id,
+            &self.token_program_id,
+            &[],
         )
     }
 
@@ -542,16 +542,56 @@ impl AtaTestHarness {
     pub fn insert_token_account_at_ata_address(&self, owner: Pubkey) -> Pubkey {
         let wallet = self.wallet.as_ref().expect("Wallet must be set");
         let mint = self.mint.expect("Mint must be set");
+
+        self.insert_token_account_at_ata_address_for_token_program(
+            *wallet,
+            mint,
+            owner,
+            self.token_program_id,
+        )
+    }
+
+    /// Insert a token account directly at the canonical ATA address for the
+    /// specified token program.
+    pub fn insert_token_account_at_ata_address_for_token_program(
+        &self,
+        wallet: Pubkey,
+        mint: Pubkey,
+        owner: Pubkey,
+        token_program_id: Pubkey,
+    ) -> Pubkey {
         self.ensure_accounts_with_lamports(&[(owner, 1_000_000)]);
         let ata_address =
-            get_associated_token_address_with_program_id(wallet, &mint, &self.token_program_id);
+            get_associated_token_address_with_program_id(&wallet, &mint, &token_program_id);
         // Create token account with wrong owner at the ATA address
-        let token_account = AccountBuilder::token_account(&mint, &owner, 0, &self.token_program_id);
+        let token_account = AccountBuilder::token_account(&mint, &owner, 0, &token_program_id);
         self.ctx
             .account_store
             .borrow_mut()
             .insert(ata_address, token_account);
         ata_address
+    }
+
+    /// Insert a token account directly at the canonical ATA address for the
+    /// specified token program.
+    pub fn insert_mint_account_for_token_program(
+        &self,
+        mint_authority: Pubkey,
+        decimals: u8,
+        token_program_id: Pubkey,
+    ) -> Pubkey {
+        self.ensure_accounts_with_lamports(&[(mint_authority, 1_000_000)]);
+        let mint_address = Pubkey::new_unique();
+        let mint_account = AccountBuilder::mint_account_with_mint_authority(
+            &mint_authority,
+            decimals,
+            &token_program_id,
+        );
+        self.ctx
+            .account_store
+            .borrow_mut()
+            .insert(mint_address, mint_account);
+        mint_address
     }
 
     /// Execute an instruction with a modified account address (for testing non-ATA addresses)
@@ -576,10 +616,7 @@ impl AtaTestHarness {
             wallet,
             mint,
             self.token_program_id,
-            CreateAtaInstructionType::CreateIdempotent {
-                bump: None,
-                rent_sysvar_via_account: false,
-            },
+            CreateAtaInstructionType::CreateIdempotent,
         );
 
         // Replace the ATA address with the wrong account address
@@ -647,27 +684,30 @@ impl AtaTestHarness {
 
 /// Encodes the instruction data payload for ATA creation-related instructions.
 pub fn encode_create_ata_instruction_data(instruction_type: &CreateAtaInstructionType) -> Vec<u8> {
-    match instruction_type {
-        CreateAtaInstructionType::Create {
-            bump, account_len, ..
-        } => {
-            let mut data = vec![0]; // Discriminator for Create
-            if let Some(b) = bump {
-                data.push(*b);
-                if let Some(len) = account_len {
-                    data.extend_from_slice(&len.to_le_bytes());
-                }
-            }
-            data
+    let instruction = match instruction_type {
+        CreateAtaInstructionType::Create => AssociatedTokenAccountInstruction::Create,
+        CreateAtaInstructionType::CreateIdempotent => {
+            AssociatedTokenAccountInstruction::CreateIdempotent
         }
-        CreateAtaInstructionType::CreateIdempotent { bump, .. } => {
-            let mut data = vec![1]; // Discriminator for CreateIdempotent
-            if let Some(b) = bump {
-                data.push(*b);
-            }
-            data
-        }
-    }
+        CreateAtaInstructionType::CreateWithArgs {
+            mode,
+            bump,
+            account_len,
+            ..
+        } => AssociatedTokenAccountInstruction::CreateWithArgs {
+            mode: *mode,
+            bump: bump
+                .and_then(BumpSeedHint::new)
+                .map(Into::into)
+                .unwrap_or_default(),
+            account_len: account_len
+                .and_then(AccountLenHint::new)
+                .map(Into::into)
+                .unwrap_or_default(),
+        },
+    };
+
+    wincode::serialize(&instruction).unwrap()
 }
 
 /// Build a create associated token account instruction with a given discriminator
@@ -680,34 +720,64 @@ pub fn build_create_ata_instruction(
     token_program: Pubkey,
     instruction_type: CreateAtaInstructionType,
 ) -> Instruction {
-    let include_rent_sysvar = match instruction_type {
-        CreateAtaInstructionType::Create {
-            rent_sysvar_via_account,
-            ..
+    let mut instruction = match instruction_type {
+        CreateAtaInstructionType::Create => {
+            create_associated_token_account(&payer, &wallet, &mint, &token_program)
         }
-        | CreateAtaInstructionType::CreateIdempotent {
-            rent_sysvar_via_account,
-            ..
-        } => rent_sysvar_via_account,
+        CreateAtaInstructionType::CreateIdempotent => {
+            create_associated_token_account_idempotent(&payer, &wallet, &mint, &token_program)
+        }
+        CreateAtaInstructionType::CreateWithArgs {
+            mode,
+            bump,
+            account_len,
+            rent_sysvar,
+        } => {
+            let interface_mode = match mode {
+                CreateMode::Always => InterfaceCreateMode::Always,
+                CreateMode::Idempotent => InterfaceCreateMode::Idempotent,
+            };
+            let mut args = CreateArgs::new(interface_mode);
+            if let Some(len) = account_len {
+                args = args.with_account_len(len);
+            }
+            if !rent_sysvar {
+                args = args.without_rent_sysvar();
+            }
+            let mut instruction = create_associated_token_account_with_args(
+                &payer,
+                &wallet,
+                &mint,
+                &token_program,
+                args,
+            );
+            // Allow tests to specify no bump hint or an intentionally wrong bump hint
+            instruction.data[2] = bump.unwrap_or(0);
+            instruction
+        }
     };
 
-    let mut accounts = vec![
-        AccountMeta::new(payer, true),
-        AccountMeta::new(ata_address, false),
-        AccountMeta::new_readonly(wallet, false),
-        AccountMeta::new_readonly(mint, false),
-        AccountMeta::new_readonly(system_program::id(), false),
-        AccountMeta::new_readonly(token_program, false),
-    ];
-    if include_rent_sysvar {
-        accounts.push(AccountMeta::new_readonly(rent::id(), false));
-    }
+    instruction.program_id = ata_program_id;
+    instruction.accounts[1] = AccountMeta::new(ata_address, false);
+    instruction
+}
 
-    Instruction {
-        program_id: ata_program_id,
-        accounts,
-        data: encode_create_ata_instruction_data(&instruction_type),
-    }
+pub fn build_recover_nested_instruction(
+    wallet: &Pubkey,
+    owner_mint: &Pubkey,
+    nested_mint: &Pubkey,
+    owner_token_program_id: &Pubkey,
+    nested_token_program_id: &Pubkey,
+    multisig_signers: &[&Pubkey],
+) -> Instruction {
+    recover_nested_with_token_programs_and_signers(
+        wallet,
+        owner_mint,
+        nested_mint,
+        owner_token_program_id,
+        nested_token_program_id,
+        multisig_signers,
+    )
 }
 
 pub struct AccountBuilder;
@@ -750,10 +820,38 @@ impl AccountBuilder {
             close_authority: close_authority.into(),
         };
 
-        if *token_program == spl_token_2022_interface::id() {
+        let mut account = if *token_program == spl_token_2022_interface::id() {
             mollusk_svm_programs_token::token2022::create_account_for_token_account(account_data)
         } else {
             mollusk_svm_programs_token::token::create_account_for_token_account(account_data)
-        }
+        };
+        // Ensure the account is owned by specified token program. This supports testing scenarios
+        // where the account is created with a custom token program.
+        account.owner = *token_program;
+        account
+    }
+
+    pub fn mint_account_with_mint_authority(
+        mint_authority: &Pubkey,
+        decimals: u8,
+        token_program: &Pubkey,
+    ) -> Account {
+        let account_data = Mint {
+            decimals,
+            freeze_authority: COption::None,
+            mint_authority: COption::Some(*mint_authority),
+            is_initialized: true,
+            supply: 0,
+        };
+
+        let mut account = if *token_program == spl_token_2022_interface::id() {
+            mollusk_svm_programs_token::token2022::create_account_for_mint(account_data)
+        } else {
+            mollusk_svm_programs_token::token::create_account_for_mint(account_data)
+        };
+        // Ensure the account is owned by specified token program. This supports testing scenarios
+        // where the account is created with a custom token program.
+        account.owner = *token_program;
+        account
     }
 }

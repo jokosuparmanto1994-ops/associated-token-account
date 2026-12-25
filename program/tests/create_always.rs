@@ -24,11 +24,7 @@ fn create_rejects_existing_ata(token_program_id: Pubkey) {
         wallet,
         mint,
         token_program_id,
-        CreateAtaInstructionType::Create {
-            bump: None,
-            account_len: None,
-            rent_sysvar_via_account: false,
-        },
+        CreateAtaInstructionType::Create,
     );
 
     harness
@@ -47,7 +43,7 @@ fn create_accepts_legacy_implicit_instruction(token_program_id: Pubkey) {
             instruction.data = vec![];
             instruction
                 .accounts
-                .push(AccountMeta::new_readonly(solana_sysvar::rent::id(), false));
+                .push(AccountMeta::new_readonly(solana_rent::sysvar::id(), false));
         },
     );
 }
