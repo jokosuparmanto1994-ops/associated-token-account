@@ -7,7 +7,7 @@ use {
     solana_rent::Rent,
     spl_associated_token_account_interface::address::get_associated_token_address_with_program_id,
     spl_associated_token_account_mollusk_harness::{
-        AtaTestHarness, CreateAtaInstructionType, build_create_ata_instruction,
+        AccountBuilder, AtaTestHarness, CreateAtaInstructionType, build_create_ata_instruction,
         token_2022_immutable_owner_account_len, token_2022_immutable_owner_rent_exempt_balance,
         token_account_rent_exempt_balance,
     },
@@ -31,11 +31,7 @@ fn create_rejects_too_few_accounts(token_program_id: Pubkey) {
         wallet,
         mint,
         token_program_id,
-        CreateAtaInstructionType::Create {
-            bump: None,
-            account_len: None,
-            rent_sysvar_via_account: false,
-        },
+        CreateAtaInstructionType::Create,
     );
     instruction.accounts.truncate(5);
 
@@ -63,11 +59,7 @@ fn create_rejects_mismatch_derivation(token_program_id: Pubkey) {
             wallet,
             mint,
             token_program_id,
-            CreateAtaInstructionType::Create {
-                bump: None,
-                account_len: None,
-                rent_sysvar_via_account: false,
-            },
+            CreateAtaInstructionType::Create,
         );
 
         instruction.accounts[account_idx] = if account_idx == 1 {
@@ -83,19 +75,44 @@ fn create_rejects_mismatch_derivation(token_program_id: Pubkey) {
     }
 }
 
-fn instruction_type(idempotent: bool, rent_sysvar_via_account: bool) -> CreateAtaInstructionType {
+fn instruction_type(idempotent: bool) -> CreateAtaInstructionType {
     if idempotent {
-        CreateAtaInstructionType::CreateIdempotent {
-            bump: None,
-            rent_sysvar_via_account,
-        }
+        CreateAtaInstructionType::CreateIdempotent
     } else {
-        CreateAtaInstructionType::Create {
-            bump: None,
-            account_len: None,
-            rent_sysvar_via_account,
-        }
+        CreateAtaInstructionType::Create
     }
+}
+
+#[test_matrix(
+    [spl_token_interface::id(), spl_token_2022_interface::id()],
+    [true, false]
+)]
+fn create_rejects_token_account_at_wrong_address(token_program_id: Pubkey, idempotent: bool) {
+    let harness = AtaTestHarness::new(&token_program_id).with_wallet_and_mint(1_000_000, 6);
+    let wallet = harness.wallet.unwrap();
+    let mint = harness.mint.unwrap();
+
+    // A token account at a non-canonical address with a mismatched stored
+    // owner. Expecting the address check must win with `InvalidSeeds`.
+    let wrong_address = Pubkey::new_unique();
+    harness.ctx.account_store.borrow_mut().insert(
+        wrong_address,
+        AccountBuilder::token_account(&mint, &Pubkey::new_unique(), 0, &token_program_id),
+    );
+
+    let instruction = build_create_ata_instruction(
+        spl_associated_token_account_interface::program::id(),
+        harness.payer,
+        wrong_address,
+        wallet,
+        mint,
+        token_program_id,
+        instruction_type(idempotent),
+    );
+
+    harness
+        .ctx
+        .process_and_validate_instruction(&instruction, &[Check::err(ProgramError::InvalidSeeds)]);
 }
 
 #[test_matrix(
@@ -122,7 +139,7 @@ fn create_rejects_wrong_token_program_account_after_passing_seed_check(
         wallet,
         mint,
         bogus_token_program,
-        instruction_type(idempotent, false),
+        instruction_type(idempotent),
     );
 
     harness.ctx.process_and_validate_instruction(
@@ -143,7 +160,7 @@ fn create_rejects_invalid_mint_data(token_program_id: Pubkey, idempotent: bool) 
             Rent::default().minimum_balance(Mint::LEN),
             vec![0; Mint::LEN - 1],
         );
-    let instruction = harness.build_create_ata_instruction(instruction_type(idempotent, false));
+    let instruction = harness.build_create_ata_instruction(instruction_type(idempotent));
 
     harness.ctx.process_and_validate_instruction(
         &instruction,
@@ -168,7 +185,7 @@ fn create_rejects_mint_not_owned_by_token_program(token_program_id: Pubkey, idem
         .unwrap()
         .owner = Pubkey::new_unique();
 
-    let instruction = harness.build_create_ata_instruction(instruction_type(idempotent, false));
+    let instruction = harness.build_create_ata_instruction(instruction_type(idempotent));
 
     harness.ctx.process_and_validate_instruction(
         &instruction,
@@ -178,14 +195,9 @@ fn create_rejects_mint_not_owned_by_token_program(token_program_id: Pubkey, idem
 
 #[test_matrix(
     [spl_token_interface::id(), spl_token_2022_interface::id()],
-    [true, false],
     [true, false]
 )]
-fn create_accepts_fresh_account(
-    token_program_id: Pubkey,
-    idempotent: bool,
-    rent_sysvar_via_account: bool,
-) {
+fn create_accepts_fresh_account(token_program_id: Pubkey, idempotent: bool) {
     let harness = AtaTestHarness::new(&token_program_id).with_wallet_and_mint(1_000_000, 6);
     let wallet = harness.wallet.unwrap();
     let mint = harness.mint.unwrap();
@@ -199,9 +211,8 @@ fn create_accepts_fresh_account(
         wallet,
         mint,
         token_program_id,
-        instruction_type(idempotent, rent_sysvar_via_account),
+        instruction_type(idempotent),
     );
-
     harness.ctx.process_and_validate_instruction(
         &instruction,
         &[
@@ -225,13 +236,25 @@ fn create_accepts_fresh_account(
 
 #[test_matrix(
     [spl_token_interface::id(), spl_token_2022_interface::id()],
-    [true, false],
+    [true, false]
+)]
+fn create_ignores_trailing_accounts(token_program_id: Pubkey, idempotent: bool) {
+    let mut harness = AtaTestHarness::new(&token_program_id).with_wallet_and_mint(1_000_000, 6);
+    let trailing_account = Pubkey::new_unique();
+
+    harness.create_and_check_ata_with_custom_instruction(instruction_type(idempotent), |ix| {
+        ix.accounts
+            .push(AccountMeta::new_readonly(trailing_account, false));
+    });
+}
+
+#[test_matrix(
+    [spl_token_interface::id(), spl_token_2022_interface::id()],
     [true, false]
 )]
 fn create_accepts_prefunded_account_below_rent_exempt_minimum(
     token_program_id: Pubkey,
     idempotent: bool,
-    rent_sysvar_via_account: bool,
 ) {
     let harness = AtaTestHarness::new(&token_program_id).with_wallet_and_mint(1_000_000, 6);
     let wallet = harness.wallet.unwrap();
@@ -254,9 +277,8 @@ fn create_accepts_prefunded_account_below_rent_exempt_minimum(
         wallet,
         mint,
         token_program_id,
-        instruction_type(idempotent, rent_sysvar_via_account),
+        instruction_type(idempotent),
     );
-
     harness.ctx.process_and_validate_instruction(
         &instruction,
         &[
@@ -275,13 +297,11 @@ fn create_accepts_prefunded_account_below_rent_exempt_minimum(
 
 #[test_matrix(
     [spl_token_interface::id(), spl_token_2022_interface::id()],
-    [true, false],
     [true, false]
 )]
 fn create_accepts_prefunded_account_above_rent_exempt_minimum(
     token_program_id: Pubkey,
     idempotent: bool,
-    rent_sysvar_via_account: bool,
 ) {
     let harness = AtaTestHarness::new(&token_program_id).with_wallet_and_mint(1_000_000, 6);
     let wallet = harness.wallet.unwrap();
@@ -304,9 +324,8 @@ fn create_accepts_prefunded_account_above_rent_exempt_minimum(
         wallet,
         mint,
         token_program_id,
-        instruction_type(idempotent, rent_sysvar_via_account),
+        instruction_type(idempotent),
     );
-
     harness.ctx.process_and_validate_instruction(
         &instruction,
         &[
@@ -321,20 +340,17 @@ fn create_accepts_prefunded_account_above_rent_exempt_minimum(
 
 #[test_matrix(
     [spl_token_interface::id(), spl_token_2022_interface::id()],
-    [true, false],
     [true, false]
 )]
 fn create_fails_cpi_with_invalid_system_program_account(
     token_program_id: Pubkey,
     idempotent: bool,
-    rent_sysvar_via_account: bool,
 ) {
     let mut harness = AtaTestHarness::new(&token_program_id).with_wallet_and_mint(1_000_000, 6);
     let bogus_system_program = Pubkey::new_unique();
     harness.ensure_account_exists_with_lamports(bogus_system_program, 1_000_000);
 
-    let mut instruction =
-        harness.build_create_ata_instruction(instruction_type(idempotent, rent_sysvar_via_account));
+    let mut instruction = harness.build_create_ata_instruction(instruction_type(idempotent));
     instruction.accounts[4] = AccountMeta::new_readonly(bogus_system_program, false);
 
     // The runtime returns `NotEnoughAccountKeys` when the CPI target (system program) is

@@ -1,10 +1,9 @@
 use {
-    crate::{
-        create::{CreateMode, process_create_associated_token_account},
-        recover::process_recover_nested,
-    },
+    crate::{create::process_create_associated_token_account, recover::process_recover_nested},
     pinocchio::{AccountView, Address, ProgramResult, error::ProgramError},
-    pinocchio_associated_token_account_interface::instruction::AssociatedTokenAccountInstruction,
+    pinocchio_associated_token_account_interface::instruction::{
+        AssociatedTokenAccountInstruction, CreateMode,
+    },
 };
 
 #[inline(always)]
@@ -13,64 +12,47 @@ pub fn process_instruction(
     accounts: &mut [AccountView],
     instruction_data: &[u8],
 ) -> ProgramResult {
-    match parse_instruction(instruction_data)? {
-        AssociatedTokenAccountInstruction::Create => {
-            process_create_associated_token_account(program_id, accounts, CreateMode::Always)
-        }
+    let instruction = AssociatedTokenAccountInstruction::try_from_bytes(instruction_data)
+        .map_err(instruction_error)?;
+
+    match instruction {
+        AssociatedTokenAccountInstruction::Create => process_create_associated_token_account(
+            program_id,
+            accounts,
+            CreateMode::Always,
+            false,
+            None,
+            None,
+        ),
         AssociatedTokenAccountInstruction::CreateIdempotent => {
-            process_create_associated_token_account(program_id, accounts, CreateMode::Idempotent)
+            process_create_associated_token_account(
+                program_id,
+                accounts,
+                CreateMode::Idempotent,
+                false,
+                None,
+                None,
+            )
         }
+        AssociatedTokenAccountInstruction::CreateWithArgs {
+            mode,
+            bump,
+            account_len,
+        } => process_create_associated_token_account(
+            program_id,
+            accounts,
+            mode,
+            true,
+            bump.get().map(Into::into),
+            account_len.get().map(Into::into),
+        ),
         AssociatedTokenAccountInstruction::RecoverNested => {
             process_recover_nested(program_id, accounts)
         }
     }
 }
 
-/// Canonical ATA instruction format:
-/// - `[]` or `[0]`: `Create`
-/// - `[1]`: `CreateIdempotent`
-/// - `[2]`: `RecoverNested`
-/// - any other payload is invalid
-#[inline(always)]
-fn parse_instruction(
-    instruction_data: &[u8],
-) -> Result<AssociatedTokenAccountInstruction, ProgramError> {
-    match instruction_data {
-        [] => Ok(AssociatedTokenAccountInstruction::Create),
-        [discriminator] => AssociatedTokenAccountInstruction::try_from(*discriminator)
-            .map_err(|_| ProgramError::InvalidInstructionData),
-        _ => Err(ProgramError::InvalidInstructionData),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{AssociatedTokenAccountInstruction, parse_instruction};
-
-    #[test]
-    fn parse_instruction_matches_ata_wire_format() {
-        assert_eq!(
-            parse_instruction(&[]).unwrap(),
-            AssociatedTokenAccountInstruction::Create
-        );
-        assert_eq!(
-            parse_instruction(&[0]).unwrap(),
-            AssociatedTokenAccountInstruction::Create
-        );
-        assert_eq!(
-            parse_instruction(&[1]).unwrap(),
-            AssociatedTokenAccountInstruction::CreateIdempotent
-        );
-        assert_eq!(
-            parse_instruction(&[2]).unwrap(),
-            AssociatedTokenAccountInstruction::RecoverNested
-        );
-    }
-
-    #[test]
-    fn parse_instruction_rejects_non_canonical_payloads() {
-        assert!(parse_instruction(&[3]).is_err());
-        assert!(parse_instruction(&[0, 0]).is_err());
-        assert!(parse_instruction(&[1, 9, 9]).is_err());
-    }
+#[cold]
+fn instruction_error(error: ProgramError) -> ProgramError {
+    error
 }

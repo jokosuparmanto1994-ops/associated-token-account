@@ -1,30 +1,29 @@
 use {
-    crate::{batch::batch_init_and_lock_owner, size::get_account_data_size},
-    pinocchio::{
-        AccountView, Address, ProgramResult, cpi::Signer, error::ProgramError, instruction::seeds,
+    crate::{
+        batch::batch_init_and_lock_owner,
+        error::{
+            illegal_owner, incorrect_program_id, invalid_account_data, invalid_owner,
+            invalid_seeds, not_enough_account_keys,
+        },
+        size::get_token_2022_account_data_size,
     },
+    pinocchio::{AccountView, Address, ProgramResult, cpi::Signer, instruction::seeds},
     pinocchio_associated_token_account_interface::{
-        error::AssociatedTokenAccountError, pda::AssociatedTokenPda,
+        instruction::CreateMode, pda::AssociatedTokenPda,
     },
-    pinocchio_system_prefund::instructions::CreateAccountAllowPrefund,
-    pinocchio_token::instructions::InitializeAccount3,
-    pinocchio_token_2022::state::{AccountState, StateWithExtensions, TokenAccount},
+    pinocchio_system::instructions::CreateAccountAllowPrefund,
+    pinocchio_token::instructions::{InitializeAccount, InitializeAccount3},
+    pinocchio_token_2022::state::{Account, AccountState, StateWithExtensions},
 };
-
-/// Specify when to create the associated token account.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum CreateMode {
-    /// Always try to create the associated token account.
-    Always,
-    /// Only try to create the associated token account if non-existent.
-    Idempotent,
-}
 
 #[inline(always)]
 pub(crate) fn process_create_associated_token_account(
     program_id: &Address,
     accounts: &mut [AccountView],
     create_mode: CreateMode,
+    accept_rent_sysvar: bool,
+    bump_hint: Option<u8>,
+    account_len_hint: Option<u32>,
 ) -> ProgramResult {
     let [
         payer,
@@ -36,19 +35,8 @@ pub(crate) fn process_create_associated_token_account(
         remaining @ ..,
     ] = accounts
     else {
-        return Err(ProgramError::NotEnoughAccountKeys);
+        return Err(not_enough_account_keys());
     };
-    let rent_sysvar = remaining.first();
-
-    let (associated_token_address, bump_seed) = AssociatedTokenPda::derive_address_and_bump_seed(
-        program_id,
-        wallet.address(),
-        token_program.address(),
-        mint.address(),
-    );
-    if associated_token_address != *associated_token_account.address() {
-        return Err(ProgramError::InvalidSeeds);
-    }
 
     // For `CreateIdempotent`, if the ATA already exists and is valid, it's a no-op
     if create_mode == CreateMode::Idempotent
@@ -57,17 +45,41 @@ pub(crate) fn process_create_associated_token_account(
     {
         let ata_data = associated_token_account.try_borrow()?;
         // Preexisting ATA must be parsable as a token account
-        if let Ok(token_account_ext) = StateWithExtensions::<TokenAccount>::from_bytes(&ata_data) {
-            let token_account = token_account_ext.base();
+        if let Ok(token_account) = StateWithExtensions::<Account>::from_bytes(&ata_data) {
             // Preexisting ATA cannot be in the uninitialized state
-            if let Ok(account_state) = token_account.state() {
+            if let Ok(account_state) = token_account.base.state() {
                 if account_state != AccountState::Uninitialized {
-                    // Now that ATA is confirmed, it must match the wallet and mint supplied
-                    if token_account.owner() != wallet.address() {
-                        return Err(AssociatedTokenAccountError::InvalidOwner.into());
+                    // Validate expected address, using bump hint if provided
+                    let derived_ata_addr = if let Some(bump) = bump_hint {
+                        // When a `bump` is provided, the address is derived directly without performing
+                        // an on-curve check, since the account already exists. An ATA cannot be created
+                        // with either a non-canonical bump or an on-curve address.
+                        Address::derive_address(
+                            &[
+                                wallet.address().as_array(),
+                                token_program.address().as_array(),
+                                mint.address().as_array(),
+                            ],
+                            Some(bump),
+                            program_id,
+                        )
+                    } else {
+                        AssociatedTokenPda::derive_address(
+                            program_id,
+                            wallet.address(),
+                            token_program.address(),
+                            mint.address(),
+                        )
+                    };
+                    if derived_ata_addr != *associated_token_account.address() {
+                        return Err(invalid_seeds());
                     }
-                    if token_account.mint() != mint.address() {
-                        return Err(ProgramError::InvalidAccountData);
+                    // Must match the wallet and mint supplied
+                    if token_account.base.owner() != wallet.address() {
+                        return Err(invalid_owner());
+                    }
+                    if token_account.base.mint() != mint.address() {
+                        return Err(invalid_account_data());
                     }
                     // Confirmed `CreateIdempotent` no-op
                     return Ok(());
@@ -76,11 +88,54 @@ pub(crate) fn process_create_associated_token_account(
         }
     }
 
-    if !associated_token_account.owned_by(&pinocchio_system::ID) {
-        return Err(ProgramError::IllegalOwner);
+    let rent_sysvar = if accept_rent_sysvar {
+        // `CreateWithArgs` accepts rent as an optional account
+        remaining.first()
+    } else {
+        // `Create` / `CreateIdempotent` ignore trailing accounts
+        None
+    };
+
+    let (derived_ata_addr, bump_seed) = match bump_hint {
+        Some(bump) => (
+            AssociatedTokenPda::derive_address_with_bump_hint(
+                program_id,
+                wallet.address(),
+                token_program.address(),
+                mint.address(),
+                bump,
+            )?,
+            bump,
+        ),
+        None => AssociatedTokenPda::derive_address_and_bump_seed(
+            program_id,
+            wallet.address(),
+            token_program.address(),
+            mint.address(),
+        ),
+    };
+    if derived_ata_addr != *associated_token_account.address() {
+        return Err(invalid_seeds());
     }
 
-    let account_len = get_account_data_size(mint, token_program)?;
+    if !associated_token_account.owned_by(&pinocchio_system::ID) {
+        return Err(illegal_owner());
+    }
+
+    let is_spl_token = *token_program.address() == pinocchio_token::ID;
+    let account_len = if is_spl_token {
+        Account::BASE_LEN as u64
+    } else if *token_program.address() == pinocchio_token_2022::ID {
+        // Undersized accounts fail during initialization and excessive sizes fail
+        // through rent/system account-size limits.
+        if let Some(account_len_hint) = account_len_hint {
+            account_len_hint as u64
+        } else {
+            get_token_2022_account_data_size(mint, token_program)?
+        }
+    } else {
+        return Err(incorrect_program_id());
+    };
 
     // Create the PDA (handles pre-funded accounts)
     let bump_ref = &[bump_seed];
@@ -101,15 +156,19 @@ pub(crate) fn process_create_associated_token_account(
     .invoke_signed(&[signer])?;
 
     // If token-2022, lock the owner field
-    if *token_program.address() != pinocchio_token::ID {
+    if !is_spl_token {
         batch_init_and_lock_owner(
             token_program.address(),
             associated_token_account,
             mint,
-            wallet.address(),
+            wallet,
+            rent_sysvar,
         )
+    } else if let Some(rent) = rent_sysvar {
+        // If rent account was supplied, save CUs by passing it into plain `InitializeAccount`.
+        // Performs slightly better than `InitializeAccount2` given we already have owner account.
+        InitializeAccount::new(associated_token_account, mint, wallet, rent).invoke()
     } else {
-        // If spl-token, just initialize
         InitializeAccount3::new(associated_token_account, mint, wallet.address()).invoke()
     }
 }

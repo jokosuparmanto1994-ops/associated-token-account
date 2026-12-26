@@ -1,5 +1,6 @@
-RUST_TOOLCHAIN_NIGHTLY = nightly-2026-01-22
-SOLANA_CLI_VERSION = 3.1.8
+RUST_TOOLCHAIN_NIGHTLY = nightly-2026-09-21
+SOLANA_CLI_VERSION = 4.3.0
+PLATFORM_TOOLS_VERSION = 1.58
 
 nightly = +${RUST_TOOLCHAIN_NIGHTLY}
 
@@ -24,15 +25,13 @@ generate-clients:
 	@echo "No JavaScript clients to generate"
 
 generate-idl-%:
-	@cargo install --locked --version =0.9.0 codama-cli
-	codama-rs generate-idl $(call make-path,$*) -o $(call make-path,$*)/idl.json --pretty $(ARGS)
-	node scripts/postprocess-idl-$*.mjs
+	@cargo install --locked --version =0.13.2 codama-cli
+	codama-rs generate-idl $(call make-path,$*) -o idl.json --pretty $(ARGS)
 
 audit:
 	cargo audit \
-			--ignore RUSTSEC-2022-0093 \
-			--ignore RUSTSEC-2024-0344 \
-			--ignore RUSTSEC-2024-0376 $(ARGS)
+		--ignore RUSTSEC-2026-0620 \
+		$(ARGS)
 
 spellcheck:
 	cargo spellcheck --code 1 $(ARGS)
@@ -93,7 +92,6 @@ mollusk run-test \
 endef
 
 regression-%:
-	cargo build-sbf --manifest-path $(call make-path,$*)/Cargo.toml
 	$(call run-mollusk-regression,$*,program/tests/fixtures/spl_token_2022.so,pinocchio/program/fuzz/blob)
 	$(call run-mollusk-regression,$*,program/tests/fixtures/mock_token_program.so,pinocchio/program/fuzz/blob-mock)
 
@@ -101,7 +99,7 @@ format-rust:
 	cargo $(nightly) fmt --all $(ARGS)
 
 build-sbf-%:
-	cargo build-sbf --manifest-path $(call make-path,$*)/Cargo.toml $(ARGS)
+	cargo build-sbf --manifest-path $(call make-path,$*)/Cargo.toml --tools-version $(PLATFORM_TOOLS_VERSION) $(ARGS)
 
 build-wasm-%:
 	cargo build --target wasm32-unknown-unknown --manifest-path $(call make-path,$*)/Cargo.toml --all-features $(ARGS)
